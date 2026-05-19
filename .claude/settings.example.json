@@ -1,0 +1,65 @@
+{
+  "permissions": {
+    "deny": [
+      "Read(./.env)",
+      "Read(./.env.*)",
+      "Read(./**/.env)",
+      "Read(./**/.env.*)",
+      "Read(./secrets/**)",
+      "Read(./**/secrets/**)",
+      "Read(./.ssh/**)",
+      "Read(./**/*credentials*)",
+      "Read(./**/*secret*)",
+      "Bash(rm -rf *)",
+      "Bash(rm -fr *)",
+      "Bash(sudo *)",
+      "Bash(chmod -R 777 *)",
+      "Bash(chown -R *)",
+      "Bash(git push --force*)",
+      "Bash(git reset --hard*)",
+      "Bash(git clean -fd*)",
+      "Bash(curl *)",
+      "Bash(wget *)",
+      "Bash(nc *)",
+      "Bash(netcat *)",
+      "Bash(ssh *)",
+      "Bash(scp *)",
+      "Bash(rsync *)",
+      "Bash(npm publish*)",
+      "Bash(twine upload*)",
+      "Bash(gh release*)"
+    ]
+  },
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "AGENTPTY_HOOK_URL=http://127.0.0.1:8765/hooks/claude-stop python3 ${CLAUDE_PROJECT_DIR}/scripts/claude_stop_hook.py"
+          }
+        ]
+      }
+    ],
+    "StopFailure": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "AGENTPTY_HOOK_EVENT=stop_failure AGENTPTY_HOOK_URL=http://127.0.0.1:8765/hooks/claude-stop-failure python3 ${CLAUDE_PROJECT_DIR}/scripts/claude_stop_hook.py"
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "AGENTPTY_HOOK_EVENT=prompt_submit AGENTPTY_HOOK_URL=http://127.0.0.1:8765/hooks/claude-prompt-submit python3 ${CLAUDE_PROJECT_DIR}/scripts/claude_stop_hook.py"
+          }
+        ]
+      }
+    ]
+  }
+}

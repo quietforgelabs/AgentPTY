@@ -1,0 +1,34 @@
+.DS_Store
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+build/
+dist/
+*.egg-info/
+
+# Local environments
+.venv/
+venv/
+.env
+.env.*
+!.env.example
+
+# Claude Code local machine settings
+.claude/settings.local.json
+
+# AgentPTY runtime output
+*.log
+*.signal
+
+# Local handoff notes
+HANDOVER.md
+
+# Local planning artifacts
+docs/superpowers/
