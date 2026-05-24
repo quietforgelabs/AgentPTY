@@ -213,6 +213,20 @@ For applications, it is often easier to ask Claude to return JSON and then parse
 
 AgentPTY intentionally does not enforce this. It is an example bridge for driving an interactive CLI; you can layer whatever prompting, parsing, retries, or validation your application needs on top.
 
+## Reliability Notes
+
+Each AgentPTY session accepts one in-flight prompt at a time. If another request targets the same session while a turn is running, the API returns `409 Conflict` instead of queueing or interleaving input in the PTY.
+
+If a submitted turn times out before a `Stop` or `StopFailure` hook arrives, AgentPTY marks that session as needing recovery. Later asks for that session return `409 Conflict`; delete and recreate the session before using it again. This avoids sending a fresh prompt into a terminal that may still be generating output, waiting on permissions, or sitting in a partial state.
+
+Use `GET /sessions/{session_id}/debug` to inspect:
+
+- raw and cleaned PTY output tails
+- whether the session is busy
+- whether the session needs recovery
+- the last turn status and error
+- recent hook events for that session
+
 ## Per-Session Commands
 
 `/sessions` accepts `command` as a JSON list. This lets a session choose its own Claude Code flags without changing the server default:

@@ -14,7 +14,7 @@ from .hooks import HookEvent, HookEventStore
 ANSI_PATTERN = re.compile(r"\x1b(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
 OSC_PATTERN = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 TURN_STATUS_PATTERN = re.compile(
-    r"\((?P<seconds>\d+)s\s*·\s*↓\s*(?P<tokens>\d+)\s*tokens?\)"
+    r"\((?P<seconds>\d+)s\s*·\s*↓\s*(?P<tokens>[\d,]+)\s*tokens?\)"
 )
 CLAUDE_ANSWER_MARKER = "⏺"
 CLAUDE_STATUS_PREFIXES = ("✳", "✶", "✻", "✽", "✢")
@@ -50,9 +50,10 @@ def extract_turn_metadata(raw: str) -> TurnMetadata:
         return TurnMetadata()
 
     match = matches[-1]
+    tokens = int(match.group("tokens").replace(",", ""))
     return TurnMetadata(
         duration_seconds=int(match.group("seconds")),
-        output_tokens=int(match.group("tokens")),
+        output_tokens=tokens,
     )
 
 

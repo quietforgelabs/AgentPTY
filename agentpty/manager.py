@@ -114,6 +114,9 @@ class SessionManager:
     ) -> HookEvent:
         return self.events.publish(session_id, kind, payload)
 
+    def recent_hooks(self, session_id: str) -> Sequence[HookEvent]:
+        return self.events.recent(session_id)
+
     def close_all(self) -> None:
         with self._lock:
             sessions = list(self._sessions.values())

@@ -14,6 +14,28 @@ from agentpty.pty_runner import clean_pty_output, extract_turn_metadata, run_com
 
 
 class HookServerTests(unittest.TestCase):
+    def test_store_keeps_recent_hook_history_after_wait_consumes_queue(self):
+        store = HookEventStore()
+        store.publish("session-a", "prompt_submit", {"session_id": "session-a"})
+        store.publish("session-a", "stop", {"session_id": "session-a"})
+
+        consumed = store.wait("session-a", timeout=0, kinds={"stop"})
+
+        self.assertIsNotNone(consumed)
+        history = store.recent("session-a")
+        self.assertEqual([event.kind for event in history], ["prompt_submit", "stop"])
+
+    def test_store_trims_hook_history_to_configured_limit(self):
+        store = HookEventStore(history_limit=2)
+        store.publish("session-a", "prompt_submit", {"index": 1})
+        store.publish("session-a", "stop", {"index": 2})
+        store.publish("session-a", "stop_failure", {"index": 3})
+
+        history = store.recent("session-a")
+
+        self.assertEqual([event.kind for event in history], ["stop", "stop_failure"])
+        self.assertEqual([event.payload["index"] for event in history], [2, 3])
+
     def test_http_stop_hook_wakes_waiter_by_session_id(self):
         store = HookEventStore()
         server = start_hook_server(store=store, host="127.0.0.1", port=0)
@@ -175,6 +197,32 @@ class PtyRunnerTests(unittest.TestCase):
 
         self.assertEqual(metadata.duration_seconds, 3)
         self.assertEqual(metadata.output_tokens, 1)
+
+    def test_clean_pty_output_joins_multiple_claude_answer_blocks(self):
+        raw = (
+            "⏺첫 번째 답변입니다.\n"
+            "◌Meandering… (1s · ↓ 1 token)\n"
+            "⏺두 번째 답변입니다.\n"
+            "❯  \n"
+        )
+
+        self.assertEqual(
+            clean_pty_output(raw),
+            "첫 번째 답변입니다.\n\n두 번째 답변입니다.",
+        )
+
+    def test_clean_pty_output_keeps_readable_fallback_without_answer_marker(self):
+        raw = "\x1b[32mplain output\x1b[0m\r\nnext line\r\n"
+
+        self.assertEqual(clean_pty_output(raw), "plain output\nnext line\n")
+
+    def test_extract_turn_metadata_accepts_comma_separated_token_count(self):
+        raw = "⏺answer\n◌Meandering… (12s · ↓ 1,234 tokens)\n"
+
+        metadata = extract_turn_metadata(raw)
+
+        self.assertEqual(metadata.duration_seconds, 12)
+        self.assertEqual(metadata.output_tokens, 1234)
 
 
 class CommandHookScriptTests(unittest.TestCase):

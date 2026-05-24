@@ -14,6 +14,12 @@ class SessionResponse(BaseModel):
     returncode: Optional[int] = None
 
 
+class HookEventDebugResponse(BaseModel):
+    session_id: str
+    kind: str
+    received_at: float
+
+
 class SessionDebugResponse(BaseModel):
     session_id: str
     alive: bool
@@ -21,6 +27,11 @@ class SessionDebugResponse(BaseModel):
     buffer_bytes: int
     raw_tail: str
     cleaned_tail: str
+    busy: bool = False
+    needs_recovery: bool = False
+    last_turn_status: str = "idle"
+    last_error: Optional[str] = None
+    recent_hooks: List[HookEventDebugResponse] = Field(default_factory=list)
 
 
 class SessionsResponse(BaseModel):
