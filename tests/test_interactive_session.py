@@ -5,7 +5,11 @@ import unittest
 from unittest.mock import patch
 
 from agentpty.hooks import HookEventStore
-from agentpty.session import InteractivePtySession
+from agentpty.session import (
+    InteractivePtySession,
+    SessionBusyError,
+    SessionNeedsRecoveryError,
+)
 
 
 MOCK_INTERACTIVE_COMMAND = [
@@ -188,6 +192,79 @@ class InteractivePtySessionTests(unittest.TestCase):
         try:
             with self.assertRaises(TimeoutError):
                 session.ask("no hook", timeout=0.1)
+        finally:
+            session.close()
+
+    def test_ask_rejects_concurrent_turn_on_same_session(self):
+        store = HookEventStore()
+        session = InteractivePtySession(
+            SLOW_RESPONSE_COMMAND,
+            session_id="session-busy",
+            events=store,
+        )
+        result_holder = {}
+
+        def ask_first() -> None:
+            result_holder["result"] = session.ask("first", timeout=2)
+
+        try:
+            ask_thread = threading.Thread(target=ask_first)
+            ask_thread.start()
+            time.sleep(0.1)
+
+            with self.assertRaises(SessionBusyError):
+                session.ask("second", timeout=0.1)
+
+            snapshot = session.debug_snapshot()
+            self.assertTrue(snapshot.busy)
+            self.assertEqual(snapshot.last_turn_status, "running")
+
+            self._publish_stop_after(store, "session-busy", 0.2)
+            ask_thread.join(timeout=3)
+
+            self.assertIn("result", result_holder)
+            self.assertIn("slow-answer:first", result_holder["result"].text)
+        finally:
+            session.close()
+
+    def test_timeout_marks_session_as_needing_recovery(self):
+        store = HookEventStore()
+        session = InteractivePtySession(
+            MOCK_INTERACTIVE_COMMAND,
+            session_id="session-timeout-recovery",
+            events=store,
+        )
+
+        try:
+            with self.assertRaises(TimeoutError):
+                session.ask("no hook", timeout=0.05)
+
+            snapshot = session.debug_snapshot()
+            self.assertFalse(snapshot.busy)
+            self.assertTrue(snapshot.needs_recovery)
+            self.assertEqual(snapshot.last_turn_status, "timeout")
+            self.assertIn("timed out waiting for hook", snapshot.last_error)
+        finally:
+            session.close()
+
+    def test_recovery_required_session_rejects_later_ask(self):
+        store = HookEventStore()
+        session = InteractivePtySession(
+            MOCK_INTERACTIVE_COMMAND,
+            session_id="session-needs-recovery",
+            events=store,
+        )
+
+        try:
+            with self.assertRaises(TimeoutError):
+                session.ask("no hook", timeout=0.05)
+
+            with self.assertRaises(SessionNeedsRecoveryError):
+                session.ask("next turn", timeout=0.1)
+
+            snapshot = session.debug_snapshot()
+            self.assertTrue(snapshot.needs_recovery)
+            self.assertEqual(snapshot.last_turn_status, "needs_recovery")
         finally:
             session.close()
 

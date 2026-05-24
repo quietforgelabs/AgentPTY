@@ -29,6 +29,20 @@ TRUST_WORKSPACE_MARKERS = (
     "Yes, I trust this folder",
     "Enter to confirm",
 )
+TURN_STATUS_IDLE = "idle"
+TURN_STATUS_RUNNING = "running"
+TURN_STATUS_COMPLETED = "completed"
+TURN_STATUS_TIMEOUT = "timeout"
+TURN_STATUS_FAILED = "failed"
+TURN_STATUS_NEEDS_RECOVERY = "needs_recovery"
+
+
+class SessionBusyError(RuntimeError):
+    pass
+
+
+class SessionNeedsRecoveryError(RuntimeError):
+    pass
 
 
 @dataclass(frozen=True)
@@ -48,6 +62,10 @@ class SessionDebugSnapshot:
     cleaned_tail: str
     buffer_bytes: int
     returncode: Optional[int]
+    busy: bool = False
+    needs_recovery: bool = False
+    last_turn_status: str = TURN_STATUS_IDLE
+    last_error: Optional[str] = None
 
 
 class InteractivePtySession:
@@ -77,64 +95,99 @@ class InteractivePtySession:
         self._buffer = bytearray()
         self._buffer_condition = threading.Condition()
         self._closed = False
+        self._ask_lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._needs_recovery = False
+        self._last_turn_status = TURN_STATUS_IDLE
+        self._last_error: Optional[str] = None
         self._auto_trust_attempted = False
         self._reader = threading.Thread(target=self._read_loop, daemon=True)
         self._reader.start()
 
     def ask(self, message: str, *, timeout: Optional[float] = None) -> InteractiveTurnResult:
-        if not self.is_alive():
-            raise RuntimeError("interactive PTY process is not running")
+        if not self._ask_lock.acquire(blocking=False):
+            raise SessionBusyError(f"session is busy: {self.session_id}")
 
-        effective_timeout = _resolve_ask_timeout(timeout)
-        self._wait_for_initial_output_if_needed(_resolve_startup_output_timeout())
-        self._wait_for_quiet_output(
-            OUTPUT_QUIET_PERIOD,
-            max_wait=_resolve_pre_send_drain_timeout(),
-        )
-        if self._maybe_auto_trust_workspace():
+        try:
+            if self._needs_recovery:
+                error_message = (
+                    f"session needs recovery after a timed out turn: {self.session_id}"
+                )
+                self._set_turn_status(TURN_STATUS_NEEDS_RECOVERY, error_message)
+                raise SessionNeedsRecoveryError(error_message)
+
+            self._set_turn_status(TURN_STATUS_RUNNING, None)
+            if not self.is_alive():
+                error_message = "interactive PTY process is not running"
+                self._set_turn_status(TURN_STATUS_FAILED, error_message)
+                raise RuntimeError(error_message)
+
+            effective_timeout = _resolve_ask_timeout(timeout)
+            self._wait_for_initial_output_if_needed(_resolve_startup_output_timeout())
             self._wait_for_quiet_output(
                 OUTPUT_QUIET_PERIOD,
                 max_wait=_resolve_pre_send_drain_timeout(),
             )
-        self.events.clear(self.session_id)
+            if self._maybe_auto_trust_workspace():
+                self._wait_for_quiet_output(
+                    OUTPUT_QUIET_PERIOD,
+                    max_wait=_resolve_pre_send_drain_timeout(),
+                )
+            self.events.clear(self.session_id)
 
-        with self._buffer_condition:
-            start = len(self._buffer)
+            with self._buffer_condition:
+                start = len(self._buffer)
 
-        self._submit_message(message)
-        event = self.events.wait(
-            self.session_id,
-            timeout=effective_timeout,
-            kinds=TERMINAL_HOOK_KINDS,
-        )
-        if event is None:
-            raise TimeoutError(f"timed out waiting for hook for session {self.session_id!r}")
+            self._submit_message(message)
+            event = self.events.wait(
+                self.session_id,
+                timeout=effective_timeout,
+                kinds=TERMINAL_HOOK_KINDS,
+            )
+            if event is None:
+                error_message = (
+                    f"timed out waiting for hook for session {self.session_id!r}"
+                )
+                self._mark_needs_recovery(error_message)
+                raise TimeoutError(error_message)
 
-        self._wait_for_quiet_output(
-            OUTPUT_QUIET_PERIOD,
-            max_wait=_resolve_post_hook_drain_timeout(),
-        )
-        prompt_submit_event = self.events.wait(
-            self.session_id,
-            timeout=0,
-            kinds={"prompt_submit"},
-        )
+            self._wait_for_quiet_output(
+                OUTPUT_QUIET_PERIOD,
+                max_wait=_resolve_post_hook_drain_timeout(),
+            )
+            prompt_submit_event = self.events.wait(
+                self.session_id,
+                timeout=0,
+                kinds={"prompt_submit"},
+            )
 
-        with self._buffer_condition:
-            raw = bytes(self._buffer[start:])
+            with self._buffer_condition:
+                raw = bytes(self._buffer[start:])
 
-        text = clean_pty_output(raw.decode(self.encoding, errors="replace"))
-        text = _remove_input_echo(text, message)
-        metadata = extract_turn_metadata(raw.decode(self.encoding, errors="replace"))
-        return InteractiveTurnResult(
-            text=text,
-            raw=raw,
-            event=event,
-            returncode=self._process.poll(),
-            duration_seconds=metadata.duration_seconds,
-            output_tokens=metadata.output_tokens,
-            prompt_submitted=prompt_submit_event is not None,
-        )
+            raw_text = raw.decode(self.encoding, errors="replace")
+            text = clean_pty_output(raw_text)
+            text = _remove_input_echo(text, message)
+            metadata = extract_turn_metadata(raw_text)
+            result = InteractiveTurnResult(
+                text=text,
+                raw=raw,
+                event=event,
+                returncode=self._process.poll(),
+                duration_seconds=metadata.duration_seconds,
+                output_tokens=metadata.output_tokens,
+                prompt_submitted=prompt_submit_event is not None,
+            )
+            self._set_turn_status(TURN_STATUS_COMPLETED, None)
+            return result
+        except TimeoutError:
+            raise
+        except SessionNeedsRecoveryError:
+            raise
+        except Exception as error:
+            self._set_turn_status(TURN_STATUS_FAILED, str(error))
+            raise
+        finally:
+            self._ask_lock.release()
 
     def is_alive(self) -> bool:
         return self._process.poll() is None
@@ -163,10 +216,26 @@ class InteractivePtySession:
 
         return False
 
+    def _set_turn_status(self, status: str, error: Optional[str]) -> None:
+        with self._state_lock:
+            self._last_turn_status = status
+            self._last_error = error
+
+    def _mark_needs_recovery(self, error: str) -> None:
+        with self._state_lock:
+            self._needs_recovery = True
+            self._last_turn_status = TURN_STATUS_TIMEOUT
+            self._last_error = error
+
     def debug_snapshot(self, *, tail_bytes: int = 12000) -> SessionDebugSnapshot:
         with self._buffer_condition:
             raw = bytes(self._buffer[-tail_bytes:])
             buffer_bytes = len(self._buffer)
+
+        with self._state_lock:
+            needs_recovery = self._needs_recovery
+            last_turn_status = self._last_turn_status
+            last_error = self._last_error
 
         raw_tail = raw.decode(self.encoding, errors="replace")
         return SessionDebugSnapshot(
@@ -174,6 +243,10 @@ class InteractivePtySession:
             cleaned_tail=clean_pty_output(raw_tail),
             buffer_bytes=buffer_bytes,
             returncode=self._process.poll(),
+            busy=self._ask_lock.locked(),
+            needs_recovery=needs_recovery,
+            last_turn_status=last_turn_status,
+            last_error=last_error,
         )
 
     def close(self) -> None:
