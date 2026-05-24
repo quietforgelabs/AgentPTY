@@ -198,6 +198,32 @@ class PtyRunnerTests(unittest.TestCase):
         self.assertEqual(metadata.duration_seconds, 3)
         self.assertEqual(metadata.output_tokens, 1)
 
+    def test_clean_pty_output_joins_multiple_claude_answer_blocks(self):
+        raw = (
+            "⏺첫 번째 답변입니다.\n"
+            "◌Meandering… (1s · ↓ 1 token)\n"
+            "⏺두 번째 답변입니다.\n"
+            "❯  \n"
+        )
+
+        self.assertEqual(
+            clean_pty_output(raw),
+            "첫 번째 답변입니다.\n\n두 번째 답변입니다.",
+        )
+
+    def test_clean_pty_output_keeps_readable_fallback_without_answer_marker(self):
+        raw = "\x1b[32mplain output\x1b[0m\r\nnext line\r\n"
+
+        self.assertEqual(clean_pty_output(raw), "plain output\nnext line\n")
+
+    def test_extract_turn_metadata_accepts_comma_separated_token_count(self):
+        raw = "⏺answer\n◌Meandering… (12s · ↓ 1,234 tokens)\n"
+
+        metadata = extract_turn_metadata(raw)
+
+        self.assertEqual(metadata.duration_seconds, 12)
+        self.assertEqual(metadata.output_tokens, 1234)
+
 
 class CommandHookScriptTests(unittest.TestCase):
     def test_command_hook_writes_signal_file_per_session(self):
