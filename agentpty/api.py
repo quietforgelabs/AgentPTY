@@ -9,10 +9,12 @@ from .schemas import (
     AskRequest,
     AskResponse,
     CreateSessionRequest,
+    HookEventDebugResponse,
     SessionDebugResponse,
     SessionResponse,
     SessionsResponse,
 )
+from .session import SessionBusyError, SessionNeedsRecoveryError
 
 
 def create_app(
@@ -75,6 +77,7 @@ def create_app(
             raise HTTPException(status_code=404, detail=str(error)) from error
 
         snapshot = await run_in_threadpool(session.debug_snapshot)
+        recent_hooks = await run_in_threadpool(session_manager.recent_hooks, session_id)
         return SessionDebugResponse(
             session_id=session_id,
             alive=session.is_alive(),
@@ -82,6 +85,18 @@ def create_app(
             buffer_bytes=snapshot.buffer_bytes,
             raw_tail=snapshot.raw_tail,
             cleaned_tail=snapshot.cleaned_tail,
+            busy=snapshot.busy,
+            needs_recovery=snapshot.needs_recovery,
+            last_turn_status=snapshot.last_turn_status,
+            last_error=snapshot.last_error,
+            recent_hooks=[
+                HookEventDebugResponse(
+                    session_id=event.session_id,
+                    kind=event.kind,
+                    received_at=event.received_at,
+                )
+                for event in recent_hooks
+            ],
         )
 
     @app.post("/ask", response_model=AskResponse)
@@ -105,6 +120,10 @@ def create_app(
                 timeout=request.timeout,
                 command=request.command,
             )
+        except SessionBusyError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        except SessionNeedsRecoveryError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
         except ValueError as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
         except TimeoutError as error:

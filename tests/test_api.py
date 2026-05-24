@@ -47,6 +47,19 @@ CLAUDE_STATUS_COMMAND = [
     ),
 ]
 
+SLOW_API_COMMAND = [
+    sys.executable,
+    "-u",
+    "-c",
+    (
+        "import sys, time\n"
+        "print('ready', flush=True)\n"
+        "for line in sys.stdin:\n"
+        "    time.sleep(0.3)\n"
+        "    print('slow-api-response:' + line.strip(), flush=True)\n"
+    ),
+]
+
 
 class FastApiBackendTests(unittest.TestCase):
     def test_session_lifecycle_and_ask_via_stop_hook(self):
@@ -342,6 +355,103 @@ class FastApiBackendTests(unittest.TestCase):
         self.assertTrue(asked.json()["prompt_submitted"])
 
         client.delete(f"/sessions/{session_id}")
+
+    def test_concurrent_ask_returns_conflict_for_busy_session(self):
+        app = create_app(default_command=SLOW_API_COMMAND)
+        client = TestClient(app)
+        session_id = client.post("/sessions").json()["session_id"]
+        response_holder = {}
+
+        def ask_first() -> None:
+            response_holder["response"] = client.post(
+                f"/sessions/{session_id}/ask",
+                json={"message": "first", "timeout": 2},
+            )
+
+        try:
+            ask_thread = threading.Thread(target=ask_first)
+            ask_thread.start()
+            time.sleep(0.1)
+
+            conflict = client.post(
+                f"/sessions/{session_id}/ask",
+                json={"message": "second", "timeout": 0.2},
+            )
+
+            self.assertEqual(conflict.status_code, 409)
+            self.assertIn("busy", conflict.json()["detail"])
+
+            debug = client.get(f"/sessions/{session_id}/debug")
+            self.assertEqual(debug.status_code, 200)
+            self.assertTrue(debug.json()["busy"])
+            self.assertEqual(debug.json()["last_turn_status"], "running")
+
+            time.sleep(0.3)
+            client.post("/hooks/claude-stop", json={"session_id": session_id})
+            ask_thread.join(timeout=3)
+            self.assertEqual(response_holder["response"].status_code, 200)
+        finally:
+            client.delete(f"/sessions/{session_id}")
+
+    def test_timeout_recovery_state_is_exposed_and_rejects_next_ask(self):
+        app = create_app(default_command=MOCK_INTERACTIVE_COMMAND)
+        client = TestClient(app)
+        session_id = client.post("/sessions").json()["session_id"]
+
+        try:
+            timeout = client.post(
+                f"/sessions/{session_id}/ask",
+                json={"message": "no hook", "timeout": 0.05},
+            )
+            self.assertEqual(timeout.status_code, 504)
+
+            debug = client.get(f"/sessions/{session_id}/debug")
+            self.assertEqual(debug.status_code, 200)
+            payload = debug.json()
+            self.assertFalse(payload["busy"])
+            self.assertTrue(payload["needs_recovery"])
+            self.assertEqual(payload["last_turn_status"], "timeout")
+            self.assertIn("timed out waiting for hook", payload["last_error"])
+
+            rejected = client.post(
+                f"/sessions/{session_id}/ask",
+                json={"message": "later", "timeout": 0.2},
+            )
+            self.assertEqual(rejected.status_code, 409)
+            self.assertIn("needs recovery", rejected.json()["detail"])
+        finally:
+            client.delete(f"/sessions/{session_id}")
+
+    def test_session_debug_includes_recent_hooks(self):
+        app = create_app(default_command=MOCK_INTERACTIVE_COMMAND)
+        client = TestClient(app)
+        session_id = client.post("/sessions").json()["session_id"]
+
+        try:
+            prompt = client.post(
+                "/hooks/claude-prompt-submit",
+                json={"session_id": session_id, "prompt": "hello"},
+            )
+            stop = client.post("/hooks/claude-stop", json={"session_id": session_id})
+
+            self.assertEqual(prompt.status_code, 204)
+            self.assertEqual(stop.status_code, 204)
+
+            debug = client.get(f"/sessions/{session_id}/debug")
+            payload = debug.json()
+
+            self.assertEqual(debug.status_code, 200)
+            self.assertEqual(
+                [event["kind"] for event in payload["recent_hooks"]],
+                ["prompt_submit", "stop"],
+            )
+            self.assertEqual(
+                [event["session_id"] for event in payload["recent_hooks"]],
+                [session_id, session_id],
+            )
+            self.assertIsInstance(payload["recent_hooks"][0]["received_at"], float)
+        finally:
+            client.delete(f"/sessions/{session_id}")
 
 
 if __name__ == "__main__":
