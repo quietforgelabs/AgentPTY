@@ -14,6 +14,28 @@ from agentpty.pty_runner import clean_pty_output, extract_turn_metadata, run_com
 
 
 class HookServerTests(unittest.TestCase):
+    def test_store_keeps_recent_hook_history_after_wait_consumes_queue(self):
+        store = HookEventStore()
+        store.publish("session-a", "prompt_submit", {"session_id": "session-a"})
+        store.publish("session-a", "stop", {"session_id": "session-a"})
+
+        consumed = store.wait("session-a", timeout=0, kinds={"stop"})
+
+        self.assertIsNotNone(consumed)
+        history = store.recent("session-a")
+        self.assertEqual([event.kind for event in history], ["prompt_submit", "stop"])
+
+    def test_store_trims_hook_history_to_configured_limit(self):
+        store = HookEventStore(history_limit=2)
+        store.publish("session-a", "prompt_submit", {"index": 1})
+        store.publish("session-a", "stop", {"index": 2})
+        store.publish("session-a", "stop_failure", {"index": 3})
+
+        history = store.recent("session-a")
+
+        self.assertEqual([event.kind for event in history], ["stop", "stop_failure"])
+        self.assertEqual([event.payload["index"] for event in history], [2, 3])
+
     def test_http_stop_hook_wakes_waiter_by_session_id(self):
         store = HookEventStore()
         server = start_hook_server(store=store, host="127.0.0.1", port=0)

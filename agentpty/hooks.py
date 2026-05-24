@@ -3,7 +3,10 @@ import threading
 import time
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Sequence, Set
+
+
+DEFAULT_HOOK_HISTORY_LIMIT = 20
 
 
 @dataclass(frozen=True)
@@ -15,9 +18,11 @@ class HookEvent:
 
 
 class HookEventStore:
-    def __init__(self) -> None:
+    def __init__(self, *, history_limit: int = DEFAULT_HOOK_HISTORY_LIMIT) -> None:
         self._condition = threading.Condition()
         self._events: Dict[str, List[HookEvent]] = {}
+        self._history: Dict[str, List[HookEvent]] = {}
+        self._history_limit = max(1, int(history_limit))
 
     def publish(self, session_id: str, kind: str, payload: Dict[str, Any]) -> HookEvent:
         normalized_session_id = session_id or "unknown"
@@ -30,6 +35,10 @@ class HookEventStore:
 
         with self._condition:
             self._events.setdefault(normalized_session_id, []).append(event)
+            history = self._history.setdefault(normalized_session_id, [])
+            history.append(event)
+            if len(history) > self._history_limit:
+                del history[:-self._history_limit]
             self._condition.notify_all()
 
         return event
@@ -66,6 +75,19 @@ class HookEventStore:
         with self._condition:
             events = self._events.pop(normalized_session_id, [])
         return len(events)
+
+    def recent(self, session_id: str, *, limit: Optional[int] = None) -> Sequence[HookEvent]:
+        normalized_session_id = session_id or "unknown"
+        with self._condition:
+            events = tuple(self._history.get(normalized_session_id, ()))
+
+        if limit is None:
+            return events
+
+        normalized_limit = max(0, int(limit))
+        if normalized_limit == 0:
+            return ()
+        return events[-normalized_limit:]
 
     def _pop_first_matching(
         self,
